@@ -15,6 +15,7 @@
 name="fscd"
 fscd_startflags="-d"
 fscd_stopflags="shutdown"
+fscd_statflags="status"
 fscadm_command="/usr/local/bin/fscadm"
 rcvar="fscd_enable"
 load_rc_config $name
@@ -35,6 +36,11 @@ fscd_start()
 fscd_stop()
 {
 	${fscadm_command} ${fscd_stopflags}
+}
+
+fscd_status()
+{
+	${fscadm_command} ${fscd_statflags}
 }
 
 run_rc_command "$1"

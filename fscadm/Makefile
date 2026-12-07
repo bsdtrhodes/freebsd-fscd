@@ -5,7 +5,9 @@
 PROG=	fscadm
 MAN=	fscadm.8
 
-WARNS?=	2
+WARNS?=	6
+
+LDADD+=	-ljail
 
 install:
 	install -o ${BINOWN} -g ${BINGRP} -m ${BINMODE} fscadm /usr/local/bin/

@@ -25,36 +25,52 @@
 .\"
 .\" $Id: fscadm.8 1941 2012-05-07 18:11:15Z bsdtrhodes $
 .\"
-.Dd October 26, 2026
+.Dd November 27, 2026
 .Dt FSCADM 8
 .Os
 .Sh NAME
 .Nm fscadm
 .Nd "Alter service monitoring status"
 .Sh SYNOPSIS
+.Ss To Enable a Service
 .Nm
-.Ar close
-.Nm
-.Op Fl w
-.Ar disable Ar service
-.Nm
+.Op Fl i Ar interval
+.Op Fl j Ar jail
+.Op Fl p Ar pidfile
+.Op Fl r Ar count
+.Op Fl s
 .Op Fl w
 .Ar enable Ar service
-.Op Ar pidfile
+.Ss To Disable a Service
+.Nm
+.Op Fl j Ar jail
+.Op Fl s
+.Op Fl w
+.Ar disable Ar service
+.Ss To Resume a service
+.Nm
+.Op Fl j Ar jail
+.Ar resume Ar service
+.Ss To Shutdown the Server
 .Nm
 .Ar shutdown
+.Ss To Retreive Monitoring Status
 .Nm
 .Ar status
+.Ss Get Version Information
+.Nm
+.Op Fl V
 .Sh DESCRIPTION
 The
 .Fx
 services control administration utility,
 .Nm
-enables or disables monitoring for a specified service.
-It may also be used to print a list of services
-currently being monitored or cleanly shutdown
-the services control daemon,
-.Xr fscd 8 .
+is the interface used to control the
+.Xr fscd 8
+service monitoring daemon.
+It can be used to add, remove, or resume a monitored service
+along with retrieving a list of services currently known by
+the daemon and their known states.
 .Pp
 When invoked, the
 .Nm
@@ -68,24 +84,84 @@ In addition,
 .Nm
 only supports services which may be monitored through a
 .Pa pidfile
-and have a corresponding
+or is able to return a PID from the
+.Ar status
+option being passed to their corresponding
 .Xr rc 8
 control script.
+All monitored services must have an
+.Xr rc 8
+script in either
+.Pa /etc/rc.d
+or
+.Pa /usr/local/etc/rc.d
+directories.
 .Pp
+The following options are available:
+.Bl -tag -width "Fl j Ar jail"
+.It Fl i Ar interval
+When the
+.Fl i Ar interval
+option is specified, wait the time, in seconds specified by
+.Ar interval
+before trying to restart a monitored service.
+.It Fl j Ar jail
+When the
+.Fl j
+option is specified,
+.Xr fscd
+will monitor the specified service within the named
+.Ar jail .
+This does not monitor the jail, just the named service within.
+.It Fl p Ar pidfile
+When the
+.Fl p
+option is specified, tell
+.Xr fscd
+what specific file on the system contains the PID information
+for the monitored service.
+By default,
+.Xr fscd 8
+will attempt to access process information by using the
+Ar status
+parameter in conjunction with the
+.Xr service 8
+utility.
+Some third party software will place a pidfile in a different
+location or not provide this information through the
+.Xr service 8
+utility and this option will permit PID monitoring in those cases.
+.It Fl r Ar count
+When the
+.Fl r
+option is specified, retry to start a failed service
+.Ar count
+times before giving up and place the service into a disabled state.
+.It Fl s Ar socket
+When the
+.Fl s
+option is specified, the
+.Nm
+command will use the alternative socket named
+.Ar socket
+instead of the default socket location of
+.Pa /var/run/fscd.sock .
+.It Fl w
 When the
 .Fl w
 option is specified
 .Nm
 will attempt to write the enable or disable changes to disk.
-The following options are available:
+.It Fl V
+When the
+.Fl V
+option is specified, the
+.Nm
+utility will print the current version information.
+.El
+.Pp
+The following actions are available:
 .Bl -tag -width ".Cm shutdown"
-.It Cm close
-Close the
-.Xr fscd 8
-daemon but leave its service configuration file,
-.Pa /var/db/fsc/services.db ,
-in place.
-This is preferred when services will persist over system reboots.
 .It Cm disable
 Disable monitoring for the requested service.
 The service will not be stopped prior to removal.
@@ -99,7 +175,9 @@ control script name and the second is an absolute path to the
 A service must have an enable entry in
 .Xr rc.conf 5
 or it will not be added.
-If the service is currently not running, it will be started
+If the service is currently not running,
+.Xr fscd 8
+will attempt to start the service prior to monitoring by
 using the provided information.
 If the service cannot start,
 .Nm
@@ -116,15 +194,26 @@ Print the
 process id and a list of all services being monitored.
 Services that cannot be started through
 .Xr fscd 8
-will be removed from the list during failure.
+will be added to a restart queue and attempted five more times
+with a one minute pause between attempts.
+.It Cm resume
+Restore the monitoring of a dead service.
+If a service cannot be started by
+.Xr fscd
+after the retry attempts have been exhausted will be considered
+dead and remain stopped until the service is either removed or
+added back to the monitoring queue using the
+.Ar resume
+option.
 .El
-.Pp
-In both the enable and disable cases,
-.Nm fscd
-will update the database file with the new information.
 .Sh EXIT STATUS
 Exit status is 0 on success or 1 if the command has failed
-to start a service.
+in some way.
+At present,
+.Nm
+does not return the failure code of
+.Xr fscd 8
+to the environment, only the status of itself.
 .Sh SEE ALSO
 .Xr rc.conf 5 ,
 .Xr fscd 8 ,
@@ -134,7 +223,7 @@ to start a service.
 .Sh HISTORY
 The
 .Nm
-utility is available as part of the ports collection or online via github.
+utility is available as part of the ports collection or online via GitHub.
 .Sh AUTHORS
 The
 .Nm fsc

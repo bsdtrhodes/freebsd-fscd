@@ -25,7 +25,7 @@
 .\"
 .\" $Id: fscd.8 2063 2013-06-03 14:03:41Z bsdtrhodes $
 .\"
-.Dd October 22, 2026
+.Dd November 22, 2026
 .Dt FSCD 8
 .Os
 .Sh NAME
@@ -55,7 +55,6 @@ from its configuration file,
 .Pa /usr/local/etc/fscd.conf ,
 and create a socket to listen for messages from
 .Xr fscadm 8 ,
-.Fx
 the services control administration utility.
 The
 .Xr fscadm 8
@@ -64,7 +63,7 @@ management utility will allow for the addition or deletion of services from the
 utility's internal monitoring list.
 .Pp
 When monitored services terminate,
-.Xr fscd 8
+.Nm
 will attempt to restart them and log status update messages using the
 .Dv LOG_NOTICE
 facility.
@@ -111,6 +110,12 @@ from monitoring through the use of the
 .Xr fscadm 8
 management utility.
 .Sh IMPLEMENTATION NOTES
+There are several service states that
+.Nm
+understands and are documented here.
+For more information about the communication mechanisms between the
+management utility and service, see
+.Xr fsc_protocool 7 .
 .Ss SERVICE STATE
 A service managed by the
 .Nm
@@ -128,6 +133,10 @@ watcher for exit monitoring.
 .It Sy Restarting
 A restart operation is in progress and other workers must be blocked from
 initiating a competing restart for that service.
+.It Sy Resuming
+A service has exhausted every retry, entered the disabled state, and has
+been manually requested to resume being monitored by a request from a
+privileged user on the system.
 .It Sy Pending
 A restart attempt has failed and the service has at least one pending retry
 scheduled for a future attempt.
@@ -153,8 +162,10 @@ watcher.
 .It
 If a restart fails, the service is scheduled for a pre-defined
 number of retry attempts.
-Right now, this is hard coded at five (5) but in the future it may be
-an option supplied on the command line or specified in the configuration file.
+If a time between retry attempts (interval) and total number of retry
+counts (retry count) was not specified on the command line, they will
+be set at reasonable defaults of sixty (60) seconds between attempts
+(interval) and five (5) attempts to restart total (retry count).
 .It
 Each retry has a deadline calculated using
 .Dv CLOCK_MONOTONIC .
@@ -194,6 +205,39 @@ monitored service list, the
 watcher, and the retry queue.
 No retry entry should re-register the service for monitoring.
 .El
+.Ss SERVICE UNIQUNESS
+A service is considered unique through the use of three methods:
+.Bl -bullet
+.It
+A service name by itself, running on the host system and not in a
+jail, and is unique on the host system.
+.It
+A service name and its corresponding jail name does not match any
+registered combination of the two thereof, and may be
+found by using both when managing the service.
+.It
+A service name does not match another service name which is currently
+registered and being monitored on the system.
+This would mean that
+.Xr sshd 8
+and
+.Xr sshd 8
+are both registered and running; however, one is a jail with a name
+different than another jail running the same service.
+In this example, three versions of
+.Xr sshd 8
+could all be running with one on the host system, one in a jail
+named
+.Nm sshjail0
+and another named
+.Nm sshjail1 .
+.It
+As an internal state, a service with a unique ID known to
+.Nm
+and managed through the use of an ID which may be seen when
+reviewing the status output from
+.Nm .
+.El
 .Ss SIGNALS
 Several signals do not restart the service immediately as they may be the
 result of a privileged user taking action.
@@ -217,6 +261,11 @@ SIGKILL
 .El
 .Sh OPTIONS
 .Bl -tag -width indent
+.It Fl c Ar file
+Use the alternative configuration file specified by
+.Ar file
+instead of the default
+.Pa /usr/local/etc/fscd.conf .
 .It Fl d
 Run
 .Nm
@@ -228,10 +277,16 @@ Force overwriting a pre-existing socket.
 A stale socket may exist if the
 .Nm
 utility is already running or was not properly shut down previously.
-.It Fl V
-Print out the version of
-.Nm
-and exit.
+.It Fl p Ar pidfile
+Use the supplied, alternative
+.Ar pidfile
+instead of the standard file created at
+.Pa /var/run/fscd.pid .
+.It Fl s Ar socket
+Use the alternative
+.Ar socket
+instead of the default socket created at
+.Pa /var/run/fscd.sock .
 .It Fl v
 Verbose, run in the foreground and print messages to the console instead of
 sending them to the
@@ -250,21 +305,10 @@ or
 will be available in the
 .Pa /var/log/messages
 log file.
-.It Fl c Ar file
-Use the alternative configuration file specified by
-.Ar file
-instead of the default
-.Pa /usr/local/etc/fscd.conf .
-.It Fl p Ar pidfile
-Use the supplied, alternative
-.Ar pidfile
-instead of the standard file created at
-.Pa /var/run/fscd.pid .
-.It Fl s Ar socket
-Use the alternative
-.Ar socket
-instead of the default socket created at
-.Pa /var/run/fscd.sock .
+.It Fl V
+Print out the version of
+.Nm
+and and the current protocol version and exit.
 .El
 .Sh FILES
 .Bl -tag -width /usr/local/etc/fscd.conf
@@ -280,7 +324,7 @@ utility is started.
 Name and location of the
 .Ux
 domain socket used to communicate information between
-.Xr fscd 8
+.Nm
 and
 .Xr fscadm 8 .
 .El
@@ -290,6 +334,7 @@ and
 .Xr syslog 3 ,
 .Xr fscd.conf 5 ,
 .Xr rc.conf 5 ,
+.Xr fsc_protocol 7 ,
 .Xr fscadm 8 ,
 .Xr rc 8 ,
 .Xr rcorder 8 ,
@@ -310,7 +355,15 @@ utility may fail to start a service if the parent died with a
 SIGKILL and children, with unique PIDs are not subsequently
 killed off.
 Such cases usually leave resources, such as port numbers or
-pidfiles around which confuse
-.Xr service 8 .
+pidfiles around which confuse both
+.Xr service 8
+and
+.Nm .
 This behavior has been observed on several operating systems
 and should possibly be fixed by the software in question.
+If
+.Nm
+dies prematurely, it will do the same thing, leaving a former
+pidfile and socket file in place.
+When started again, the default action is to just remove these
+and move on with the task at hand.
