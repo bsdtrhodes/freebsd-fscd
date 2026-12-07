@@ -1,0 +1,620 @@
+.\"-
+.\" Copyright (c) 2026 Tom Rhodes
+.\" All rights reserved.
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions
+.\" are met:
+.\" 1. Redistributions of source code must retain the above copyright
+.\"    notice, this list of conditions and the following disclaimer.
+.\" 2. Redistributions in binary form must reproduce the above copyright
+.\"    notice, this list of conditions and the following disclaimer in the
+.\"    documentation and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+.\" ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+.\" ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+.\" OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+.\" HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+.\" LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+.\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+.\" SUCH DAMAGE.
+.\"
+.Dd November 21, 2026
+.Dt FSC_PROTOCOL 7
+.Os
+.Sh NAME
+.Nm fsc_protocol
+.Nd "fsc protocol implementation notes"
+.Sh DESCRIPTION
+This rather circuitous document describes the current protocol
+design implementation used between
+.Nm fscadm ,
+the client and
+.Nm fscd ,
+the server.
+To facilitate new functionality, such as jail support and retry controls,
+.Nm fsc
+now uses TLVs that are passed between client and server over the
+.Dv PF_LOCAL
+socket with delegations for the needed actions actions, such as transport,
+dispatch, and operational parts.
+Attempting to establish a clear ownership boundary was part of this
+implementation.
+For example,
+.Fn connect_monitor
+only cares about
+.Fn sendmsg
+and
+.Fn recvmsg
+parts while
+.Fn pkt_switcher
+routes according to the packet header and other functions will extract
+the datagram.
+I moved it to using
+.Dv SOCK_SEQPACKET
+as it preserves boundaries and we now send records instead of the old
+method of sending tokenized strings.
+.Pp
+The protocol version is  globally and used to reject packets that may
+have changes between versions, such as new verbs, different sizes,
+or other changes.
+At the time of this writing, that version is
+.Fa "1"
+and should increment by whole numbers over time.
+See
+.Dv SVS_PROTO_VER .
+.Pp
+The maximum message size is also a global and is set as 65536 (64 KiB),
+and there are checks everywhere to force compliance to the size.
+This limit applies to the entire packet, including header and any
+payload included.
+Both
+.Nm fscadm
+and
+.Nm fscd
+allocate send and receive buffers based on this limit.
+See
+.Dv SVS_MAX_MSG .
+.Sh PACKET CONSTRUCTION
+The header at the top of the packet includes a verb to help passing
+instructions along.
+The header is defined as an enum listing each possible verb the server
+and client understands:
+.Bd -literal
+/* Action enum */
+enum svsverb {
+        VENABLE = 1,
+        VDISABLE = 2,
+        VRESUME = 3,
+        VSTATUS = 4,
+        VSHUTDOWN = 5
+};
+.Ed
+.Pp
+Each header is expected to contain three elements, a version, an action,
+and a length.
+They are all defined as
+.Vt uint32_t
+variables and are required.
+The version includes the protocol version, action contains the numeric
+verb defined in the
+.Vt svsverb
+enum, and length only describes the payload size at the end of the packet.
+Consequently, the complete packet size is calculated as
+.Ql sizeof(struct svs_header)
+plus the value stored in length.
+When a packet is constructed, it requires the use of the following
+.Vt svs_header
+struct:
+.Bd -literal
+/* Service header */
+struct svs_header {
+        uint32_t version;
+        uint32_t action;
+        uint32_t length;
+};
+.Ed
+.Pp
+Underneath the header is the TLV header.
+The TLV header is a struct of type
+.Vt svs_tlv
+that contains a
+.Va type
+and a
+.Va length ,
+both defined as
+.Vt uint32_t
+variables:
+.Bd -literal
+/* Service datagram */
+struct svs_tlv {
+        uint32_t type;
+        uint32_t length;
+};
+.Ed
+.Pp
+The type is made up of components needed to either construct, modify,
+or tear down a service entry.
+The only option for modification at this point in time is
+.Dv resuming
+which restarts a paused service entry and adds it back to the
+monitoring queue.
+See
+.Em Service States
+in the
+.Xr fscd 8
+manual page.
+The type variable is used to tell the server what is needed to work
+with the service and are defined in the following enum:
+.Bd -literal
+/* Service details */
+enum svs_fields {
+        SVS_NAME = 1,
+        SVS_PIDFILE = 2,
+        SVS_JAIL = 3,
+        SVS_RETRYINT = 4,
+        SVS_RETRYCNT = 5
+};
+.Ed
+.Pp
+These fields describe the data that is packed at the end of a packet
+while length tells us the
+.Dv length
+of that variable.
+For example, when the
+.Nm sshd
+service is added:
+.Pp
+The type is:
+.Vt SVS_NAME
+is passed as
+.Va 1 ;
+The
+.Vt length
+will be set at 5 bytes, the size of
+.Nm sshd
+and the required NUL terminator at the end.
+The word
+.Va sshd\0
+will be tacked to the end of the packet, right past the
+.Va length
+variable.
+It is passed at the end whereas
+.Vt SVS_NAME
+is passed as this specific TLV type.
+Note that the structure length describes the payload only, not the size
+of the TLV header.
+.Pp
+The TLV header identifies the fields and specifies the length of its
+associated value.
+The server uses this information to determine how much data belongs
+to that particular field before advancing to the next TLV.
+Thus, the visual of this packet is:
+.Bd -literal
++--------------------+
+| Version            | <----- SVS_PROTO_VER
++--------------------+
+| action             | <----- Action/Verb (e.g.: VENABLE)
++--------------------+
+| Payload Length     | <----- Length of the payload (after the header)
++--------------------+
+| Payload (if any)   | <----- TLVs for enable|disable|resume & flags
++--------------------+
+.Ed
+.Pp
+The TLV will look like:
+.Bd -literal
++----------------------+
+| Type (uint32_t)      | <----- The field we are setting (e.g: SVS_NAME)
++----------------------+
+| Length (uint32_t)    | <----- Length of the payload (after the header)
++----------------------+
+| Value (Length bytes) | <----- The actual payload (e.g.: "sshd\0")
++----------------------+
+.Ed
+.Pp
+When
+.Nm fscd
+works with the packet and reads in data, a response is sent back to
+.Nm fscadm
+so the client can provide additional information to the user.
+For more information, look at the information written in
+.Pa /var/log/messages ,
+and for more information, including packet sizes, build with
+.Dv DEBUG
+defined.
+The response back to the client follows a slightly different format.
+Based on what happens in
+.Nm fscd ,
+a response will include a status type as defined in the
+.Va svs_response_type
+enum:
+.Bd -literal
+/* Response enum */
+enum svs_response_type {
+        SVS_STATUS_SUCCESS = 1,
+        SVS_STATUS_FAILURE = 2,
+        SVS_STATUS_INVALID_VERSION = 3,
+        SVS_STATUS_INVALID_PACKET = 4,
+        SVS_STATUS_INVALID_TLV = 5,
+        SVS_STATUS_UNKNOWN_COMMAND = 6,
+        SVS_STATUS_UNKNOWN_TLV = 7,
+        SVS_STATUS_SERVICE_NOT_FOUND = 8,
+        SVS_STATUS_SERVICE_EXISTS = 9,
+        SVS_STATUS_INTERNAL_ERROR = 10
+};
+.Ed
+.Pp
+The response is usually accompanied with additional information related to
+the action performed, but not all.
+Some messages, especially errors, are outside the scope of the response
+packet and they are written to
+.Pa /var/log/messages .
+Thus, some error information might need collected from the logfile
+as well.
+The enum data is added to the header and sent back with the
+information in a manner similar to original requests.
+This header format follows a similar method to the initial request,
+using the structure
+.Vt svs_response :
+.Bd -literal
+struct svs_response {
+        uint32_t version;
+        uint32_t status;
+        uint32_t length;
+};
+.Ed
+.Pp
+Like the original request, this contains the header information, all stored
+as
+.Va uint32_t
+values, and includes the required information of version, the status
+(defined in the enum above) of the request, and the length.
+Therefore, the response length describes the complete response payload,
+including its terminating NUL byte.
+It does not include the response header itself.
+However, unlike requests, the response uses a fixed size header and does
+not use TLV encoding.
+The status field identifies the result of the requested operation,
+while the payload provides additional information for the client.
+A successful transport does not necessarily indicate a successful
+operation; clients must inspect the response status.
+To obtain the length of the data, including header, to allow the reading of
+the response message.
+As noted, the response message is not a collection of TLVs but a string of
+information that is also NUL terminated as the rule is.
+That is all the payload contains, a NUL terminated string letting us know
+what happened or may have happened underneath the hood.
+The NUL terminator is included in the response length.
+The end result of a response packet looks like:
+.Bd -literal
++--------------------+
+| Version            | <----- SVS_PROTO_VER
++--------------------+
+| Status             | <----- The returned service status
++--------------------+
+| Payload Length     | <----- Length of the next field of text (the payload)
++--------------------+
+| Response Payload   | <----- Response from fscd
++--------------------+
+.Ed
+.Ss PACKET PATH
+When the client builds a message for the server, or the server
+builds a response to the client, the message is assembled in a
+buffer to be sent.
+Using the previous example of
+.Nm sshd ,
+it may be added using a command similar to the following.
+It just so happens that
+.Nm sshd
+is a decently fast process to start and stop,
+and so a retry interval of
+.Va 15
+is very realistic along with
+.Va 3
+restart attempts:
+.Bl -bullet
+.It
+The user runs
+.Pp
+.Dl fscadm -p /var/run/sshd.pid -r 3 -i 15 enable sshd
+.It
+When read, fscadm will construct a header containing the following
+information:
+.Sy version: The protocol version
+.Sy action: The requested action (verb)
+.Sy length: The number of bytes following the header
+.El
+.Pp
+Therefore, with the above command, the packet will look like the following.
+.Bd -literal
+header:1:length of the payload after the header (TLVs):
+tlv0:1:5 "sshd\0"
+tlv1:2:18 "/var/run/sshd.pid\0"
+tlv3:4:3 "15\0"
+tlv2:5:2 "3\0"
+.Ed
+.Pp
+The total of this TLV combined payload size is 60 bytes, and the total packet
+size is 72 (12-byte header and 60 byte payload).
+Note that flags are added to the packet in the order provided but the server
+does not care about TLV ordering as each is processed in a similar.
+Numbers come are passed in as C strings as is attributed to
+.Fn getopt ,
+but they are not converted until they reach the server.
+Similar to the OSI model, the packet will be assembled by creating the
+header and adding each TLV to the end, and then the total length is calculated.
+It is important to note that I mentioned using strings.
+All string-valued TLVs constructed by the client include a terminating NUL
+byte within their declared length.
+The server must validate the TLV boundaries and termination before treating
+the value as a safe to access string variable.
+This was for no other reason than it was easier to add it at the end
+during packet construction as opposed to adding it after it was already
+constructed and sent.
+Note that some commands, such as
+.Va shutdown ,
+do not contain any TLVs.
+.Pp
+The packet is then, in
+.Nm fscadm ,
+passed over to packet dispatcher which fills out the request like so:
+.Bd -literal
+size_t offset, total_size
+.Ed
+these are the important variables here and are updated throughout the process
+as TLVs are added.
+The process is as followed:
+.Bd -literal
+size_t total_size = sizeof(struct svs_header)
+size_t offset = total_size.
+.Ed
+.Sh CLIENT
+First, we see that the request has a name, so now:
+.Bd -literal
+total_size += sizeof(struct svs_tlv) + strlen(sshd) + 1.
+total_size += sizeof(struct svs_tlv) + strlen(/var/run/sshd.pid) + 1.
+total_size += sizeof(struct svs_tlv) + strlen(3) + 1.
+total_size += sizeof(struct svs_tlv) + strlen(15) + 1.
+.Ed
+.Pp
+Now we have size and lengths to store TLV containing our
+NUL terminated string.
+We create a service request: svs, with the header containing:
+.Bd -literal
+protocol version: 1
+action: 1 (VENABLE)
+length: total_size - sizeof(struct svs_header)
+.Ed
+.Pp
+Then we call
+.Fn malloc
+to create a buffer of total size and begin by doing a
+.Fn memcopy
+of the header into that buffer.
+Here is where
+.Va offset
+displays usefulness to tracking alignment.
+Earlier it was set to the size of our header, it should now be at the very
+end of the header and as we add TLVs to the packet,
+.Va offset
+is moved to the location in the buffer where the start of the next TLV will go.
+And each TLV is stacked at the end as the offset is further moving the position
+along the buffer providing space for that data.
+The end result for this request would look like:
+.Bd -literal
++----------------------+
+|1                     |
++----------------------+
+|1                     |
++----------------------+
+|60                    |
++----------------------+
+|1:sshd\0              |
++----------------------+
+|2:/var/run/sshd.pid\0 |
++----------------------+
+|5:3\0                 |
++----------------------+
+|4:15\                 |
++----------------------+
+.Ed
+.Pp
+Once complete, the packet (buffer) is sent to the local connection function in
+.Nm fscadm and named
+.Fn fscd_connect .
+Pp
+Once in
+.Fn fscd_connect ,
+the packet will no longer be modified but stored in the
+.Vt iov
+for transport.
+Since
+.Nm fsc
+has moved to using
+.Dv SOCK_SEQPACKET ,
+the transport as moved from
+.Fn send
+and
+.Fn recv
+to
+.Fn sendmsg
+and
+.Fn recvmsg .
+Using
+.Dv SOCK_SEQPACKET
+preserves message boundaries, allowing each request and response to be
+transmitted as a discrete record.
+On receipt of a message,
+.Va MSG_TRUNC
+is checked to detect records that exceed the available receive buffer.
+Additional validation ensures that the received record matches the length
+specified in its header.
+Additional validation ensures that the received record matches the
+lengths specified in its header.
+This provides an improvement over the original stream-based protocol
+which relied on colon-separated fields and
+required additional parsing and tokenization.
+The packet will now go over the socket and hopefully be received by
+.Nm fscd
+which will be discussed next.
+.Sh SERVER
+Like the client, this document will only mention functions in passing.
+When started, a connection monitor is set up to send/receive packets.
+When a packet is received, it goes through the following route:
+.Bl -bullet
+.It
+The
+.Fn connect_monitor
+function receives a packet.
+ Here is where several basic checks are done such as minimum header size,
+.Va MSG_TRUNC, message sizes, and more before being sent along to
+.Fn pkt_switcher .
+.It
+The
+.Fn pkt_function ,
+which acts as a packet dispatcher and response coordinator, strips the
+top header and routes it along based on the "verb."
+For our sshd example, it will be routed to the
+.Fn do_enable
+function.
+.It
+Once in
+.Fn do_enable ,
+the TLVs will be checked, validated, stripped, and used to build
+a known service.
+Further validation is done, such as whether it is already monitored,
+prior to being registered with
+.Xr kqueue 2 .
+Any errors or the successful addition will be recorded and that
+information is passed over to the responder which exists to make
+sure the information is passed back to the end user.
+That message is then sent to the
+.Fn connect_monitor
+function to be sent to the client.
+.El
+.Pp
+Ownership is strictly construed in this process (but not everywhere,
+and that needs remedied).
+Presently, communication between
+.Nm fscadm
+and
+.Nm fscd
+is divided into several functional layers.
+Specifically:
+.Bl -bullet
+.It
+The
+.Fn connect_monitor
+function handles accepting connections, receiving socket records, performing
+initial framing checks, and transmitting responses.
+.It
+The
+.Fn pkt_switcher
+function interprets the request header, determines where the request goes,
+coordinates the returned response, and passes back the formatted response.
+.It
+Verb functions, such as
+.Fn do_enable ,
+.Fn do_disable ,
+and
+.Fn do_resume ,
+interpret and validate their respective TLVs and perform the requested actions.
+The
+.Fn responder
+function constructs the standardized response packet, including the protocol
+header, operation status, and textual payload.
+.It
+The
+.Fn provide_status
+gathers information about known services and formats it for presentation.
+.El
+.Pp
+The intention is to maintain distinct responsibilities between transport,
+packet interpretation, service operations, and response generation.
+Ownership of allocated memory should be clearly established at each boundary.
+Functions returning allocated strings transfer responsibility for freeing
+those strings to their callers.
+.Sh ADDITIONAL NOTES
+A note on byte ordering.
+The protocol currently uses native host byte ordering.
+Since communication occurs exclusively over a local
+.Ux
+domain socket between processes running on the same host, network byte-order
+conversion is unnecessary.
+I am not sure how useful
+.Nm fscd
+could be made if it monitored multiple services on systems across a network
+but that was not my original goal which, at least now anyway, is a localized,
+BSD based supervisor.
+.Pp
+The NUL termination agreement deserves an honorable mention here.
+All strings are terminated during packet construction to force the invariant
+that they are safe to access.
+This is crucial to the process to ensure overall safety in accessing
+information prior to and after passing.
+Packets are validated before their contents are used to construct or
+modify any service.
+Invalid headers, TLVs, lengths, and unsupported fields are rejected without
+performing the requested service operation.
+For an example, when passing a message to the
+.Fn responder ,
+there is the following addition and this NUL terminator is included in
+the total length:
+.Bd -literal
+*reply = malloc(response->length + 1);
+memcpy(*reply, recbuf + sizeof(*response), response->length);
+(*reply)[response->length] = '\0';
+.Ed
+.Sh WARNING
+The program you are currently enjoying may appear
+better than it actually is.
+User discretion recommended.
+.Sh SEE ALSO
+.Xr accept 2 ,
+.Xr kqueue 2 ,
+.Xr recv 2 ,
+.Xr send 2 ,
+.Xr socket 2 ,
+.Xr CMSG_DATA 3 ,
+.Xr jail 3 ,
+.Xr signal 3 ,
+.Xr syslog 3 ,
+.Xr unix 4 ,
+.Xr fscd.conf 5 ,
+.Xr rc.conf 5 ,
+.Xr fscadm 8 ,
+.Xr jexec 8 ,
+.Xr rc 8 ,
+.Xr rcorder 8 ,
+.Xr service 8
+.Sh HISTORY
+Historically, the client and server would communicate using
+a string of values separated by colon (":") characters and
+tokenized on the other end.
+When adding the interval and retry count options, I wanted
+to include it with the jail support changes, but the string
+became convoluted.
+And jailname needed passed all over the place and it doubled
+the use of
+.Fn strcmp
+function calls everywhere.
+While that could have been solved with an ID, what about future
+needs that come along?
+I chose to just rewrite the entire communication system and
+move to using IDs for easy lookup.
+Why not over complicate everything, right?
+.Sh AUTHORS
+The
+.Nm fsc
+utilities and documentation were written by
+.An Tom Rhodes Aq trhodes@FreeBSD.org .
+.Sh BUGS
+Yes, mutatis mutandis, there are still bugs, and some
+will be fixed in forthcoming changes, hopefully.
+For example, we do not check for a double or more entry
+situation, like "sshd\0apache24" in a single name space.
