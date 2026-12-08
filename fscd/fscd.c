@@ -194,10 +194,11 @@ struct fscd_cfg {
 	struct retry_queue retry_queue;
 	pthread_mutex_t service_mtx;
 	pthread_cond_t retry_cv;
-	int service_thr_int;
 	pthread_t service_thr;
 	pthread_t retry_thr;
 	int kq;
+	int service_thr_int;
+	int shutdown;
 	uint64_t next_svs_id;
 };
 
@@ -392,6 +393,7 @@ main(int argc, char *argv[])
 	SLIST_INIT(&config.retry_queue);
 	config.kq = kqueue();
 	config.next_svs_id = 0;
+	config.shutdown = 0;
 	if (config.kq == -1)
 		err(1, "kqueue");
 	if ((error = pthread_mutex_init(&config.service_mtx, NULL)))
@@ -1018,9 +1020,16 @@ retry_worker(void *var)
 		 * Recheck after every wake up.
 		 */
 		for (;;) {
+			if (config->shutdown) {
+				pthread_mutex_unlock(&config->service_mtx);
+				printlog(LOG_NOTICE, "Shutdown requested. "
+				    "Retry worker exiting.");
+				return NULL;
+			}
 			if (SLIST_EMPTY(&config->retry_queue)) {
 				error = pthread_cond_wait(&config->retry_cv,
 				    &config->service_mtx);
+
 				if (error != 0) {
 					pthread_mutex_unlock(&config->
 					    service_mtx);
@@ -1028,8 +1037,8 @@ retry_worker(void *var)
 					    "failed: %s", strerror(error));
 					return NULL;
 				}
-				continue;
 			}
+			continue;
 
 			due_entry = NULL;
 			SLIST_FOREACH(entry, &config->retry_queue, next) {
@@ -2822,9 +2831,22 @@ do_shutdown(struct fscd_cfg *config, uint32_t *status)
 	struct service *svs;
 	struct retry_entry *retry;
 	char *statusbuf;
+	int error;
 
 	/* Protection for manipulation while we sweep the floor. */
 	pthread_mutex_lock(&config->service_mtx);
+
+	config->shutdown = 1;
+	error = pthread_cond_broadcast(&config->retry_cv);
+
+	if (error != 0) {
+		printlog(LOG_ERR, "Could not broadcast shutdown request. "
+		    "Some threads may try to access missing resources.");
+	}
+
+	pthread_mutex_unlock(&config->service_mtx);
+	pthread_join(config->retry_thr, NULL);
+	pthread_join(config->service_thr, NULL);
 
 	/* Clear all of our lists. */
 	while (! SLIST_EMPTY(&config->service_list)) {
@@ -2838,9 +2860,6 @@ do_shutdown(struct fscd_cfg *config, uint32_t *status)
 		SLIST_REMOVE_HEAD(&config->retry_queue, next);
 		free(retry);
 	}
-
-	/* Final unlock here. Destroy after. */
-	pthread_mutex_unlock(&config->service_mtx);
 
 	/*
 	 * XXX: If we store thread count somewhere, in the future,
@@ -2926,6 +2945,10 @@ provide_status(struct fscd_cfg *config, uint32_t *status)
 			return statusbuf;
 		}
 
+		/*
+		 * Sometimes a restart is too fast to register, maybe we
+		 * should just rely on the PID being set to -1?
+		 */
 		remaining = SVS_MAX_MSG - offset;
 		written = snprintf(statusbuf + offset, remaining,
 			"%-4ju %-20.20s %-20.20s %-52.52s %-6d %-7d "
