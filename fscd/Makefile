@@ -3,7 +3,8 @@
 #
 
 PROG=	fscd
-MAN=	fscd.conf.5 fscd.8
+SRCS=	helpers.c fscd.c query.c
+MAN=	fscd.conf.5 fsc_protocol.7 fscd.8
 CONF=	fscd.conf
 
 DPADD+=	${LIBKVM}
