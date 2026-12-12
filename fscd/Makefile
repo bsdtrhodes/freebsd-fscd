@@ -3,7 +3,7 @@
 #
 
 PROG=	fscd
-SRCS=	helpers.c fscd.c query.c
+SRCS=	helpers.c fscd.c reaper.c query.c
 MAN=	fscd.conf.5 fsc_protocol.7 fscd.8
 CONF=	fscd.conf
 

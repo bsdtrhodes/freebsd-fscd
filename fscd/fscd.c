@@ -78,7 +78,6 @@ __FBSDID("$FreeBSD$");
 #define SYSCONFDIR "/etc/"
 #endif
 
-
 /*
  * Work with shutdown requests to allow shutdown notifications.
  */
@@ -195,6 +194,9 @@ static int retry_service(struct fscd_cfg *, uint64_t);
 static int remove_retry(struct fscd_cfg *, uint64_t);
 static void *retry_worker(void *);
 static int run_restart_command(struct fscd_cfg *, uint64_t);
+
+/* MOVE TO REAPER? */
+static int register_child(struct fscd_cfg *);
 
 /*
  * Do all the things a main() should do. Begin by doing our important
@@ -325,6 +327,10 @@ main(int argc, char *argv[])
 	config.shutdown = 0;
 	if (config.kq == -1)
 		err(1, "kqueue");
+	if ((procsow(&config)) == -1)
+		errx(1, "Cannot acquire reaper for processes!");
+	if ((register_child(&config)) == -1)
+		errx(1, "Unable to register SIGCHLD!");
 	if ((error = pthread_mutex_init(&config.service_mtx, NULL)))
 		errc(1, error, "pthread_mutex_init");
 	if ((error = pthread_condattr_init(&retry_attr)) != 0)
@@ -391,6 +397,21 @@ handle_queue(struct fscd_cfg *config, struct kevent *kq_events)
 
 	svs_found = NULL;
 
+	/* Deal with SIGCHLD here. */
+	if (kq_events ->filter == EVFILT_SIGNAL &&
+	    kq_events->ident == SIGCHLD) {
+		printlog(LOG_DEBUG, "Got SIGCHLD, checking children.");
+		if (grim_reaping() == -1) {
+			printlog(LOG_ERR, "Could not reach children.");
+			/* XXX: Better handling here. */
+			return;
+		}
+	}
+
+	/* Be careful! */
+	if (kq_events->filter != EVFILT_PROC)
+		return;
+
 	if (! (kq_events->fflags & NOTE_EXIT))
 		return;
 
@@ -416,6 +437,10 @@ handle_queue(struct fscd_cfg *config, struct kevent *kq_events)
 		pthread_mutex_unlock(&config->service_mtx);
 		return;
 	}
+	/*
+	 * Reserve cleaning here. This should be done later I think.
+	 */
+	svs_found->cleaning = 1;
 
 	status = kq_events->data;
 	if (WIFSIGNALED(status)) {
@@ -440,8 +465,17 @@ handle_queue(struct fscd_cfg *config, struct kevent *kq_events)
 
 	/*
 	 * Use the found ID to manage the start process.
+	 * NOTE: Holding mutex is required for these calls.
 	 */
 	if (pretcode == 1) {
+		retval = cleanup_svs(config, mysvsid);
+		if (retval == CLEANUP_ERROR) {
+			/* I have not figured out what to do in error case. */
+			printlog(LOG_ERR, "Cleanup error during cleaning");
+		} else {
+			if (grim_reaping() == -1)
+				printlog(LOG_ERR, "Failed to cull children.");
+		}
 		retval = handle_restart(config, mysvsid);
 		if (retval == 0) {
 			svs_found = get_service_by_id(config, mysvsid);
@@ -461,6 +495,14 @@ handle_queue(struct fscd_cfg *config, struct kevent *kq_events)
 	}
 
 	if (pretcode == 0) {
+		/* XXX: HERE TOO, ERROR N'AT. */
+		retval = cleanup_svs(config, mysvsid);
+		if (retval == CLEANUP_ERROR) {
+			printlog(LOG_ERR, "Cleanup error before waiting_restart().");
+		} else {
+			if (grim_reaping() == -1)
+				printlog(LOG_ERR, "Child reaping failed.");
+		}
 		if (handle_waiting(config, mysvsid) == 0)
 			printlog(LOG_NOTICE, "Service: %s is waiting for "
 			    "a restart.", svs_found->svname);
@@ -499,6 +541,26 @@ process_exited(int status)
 }
 
 /*
+ * Register sigchild with kqueue(), move this elsewhere.
+ * XXX: This prints an error twice, see above!
+ */
+static int
+register_child(struct fscd_cfg *config)
+{
+	struct kevent cev;
+
+	EV_SET(&cev, SIGCHLD, EVFILT_SIGNAL, EV_ADD | EV_CLEAR,
+	    0, 0, NULL);
+
+	if (kevent(config->kq, &cev, 1, NULL, 0, NULL) == -1) {
+		printlog(LOG_ERR, "Could not register SIGCHLD: %s",
+		    strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+/*
  * Execute the restart command for a specific service.
  * This purposely does not modify the service list
  * or the PID lists.
@@ -524,7 +586,6 @@ run_restart_command(struct fscd_cfg *config, uint64_t mysvsid)
 
 	pthread_mutex_lock(&config->service_mtx);
 	svs = get_service_by_id(config, mysvsid);
-	pthread_mutex_unlock(&config->service_mtx);
 
 	if (svs == NULL) {
 		printlog(LOG_ERR, "Service with ID %ju went missing "
@@ -536,6 +597,7 @@ run_restart_command(struct fscd_cfg *config, uint64_t mysvsid)
 	svname = strdup(svs->svname);
 	if (svs->jailname != NULL)
 		jailname = strdup(svs->jailname);
+	pthread_mutex_unlock(&config->service_mtx);
 
 
 	/* Start in a jail, anyone? */
@@ -662,7 +724,17 @@ handle_restart(struct fscd_cfg *config, uint64_t mysvsid)
 	 * and, in a jail, we get the host's version. Maybe this is a
 	 * bug elsewhere as we should get -1 then. :(
 	 */
+	pthread_mutex_unlock(&config->service_mtx);
 	sleep(10);
+	pthread_mutex_lock(&config->service_mtx);
+	svs = get_service_by_id(config, mysvsid);
+
+	if (svs == NULL) {
+		printlog(LOG_ERR, "Service went away while waiting for "
+		    "process information.");
+		return -1;
+	}
+
 	myprocs = fill_svs_procinfo(svs);
 	if (myprocs.pid <= 0) {
 		printlog(LOG_ERR, "Could not get PIDS for service: %s.",
@@ -965,8 +1037,8 @@ retry_worker(void *var)
 					    "failed: %s", strerror(error));
 					return NULL;
 				}
+				continue;
 			}
-			continue;
 
 			due_entry = NULL;
 			SLIST_FOREACH(entry, &config->retry_queue, next) {
